@@ -1,0 +1,4 @@
+{
+  "idle_window_minutes": 10,
+  "mem_headroom_mib": 4096
+}

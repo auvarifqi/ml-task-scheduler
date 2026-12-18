@@ -1,0 +1,18 @@
+{
+  "hosts": [
+    {"name": "gpu-a", "label": "Node A (4× 80G)", "addr": "127.0.0.1",
+     "python": "/usr/bin/python3", "pythonpath": "/opt/tsched"},
+    {"name": "gpu-b", "label": "Node B (2× 24G)", "ssh": "tsched@192.0.2.11",
+     "addr": "192.0.2.11", "python": "/usr/bin/python3", "pythonpath": "/opt/tsched"}
+  ],
+  "default_host": "any",
+  "ssh_key": "keys/tsched_ed25519",
+  "ssh_from": ["192.0.2.10", "127.0.0.1", "::1"],
+  "idle_window_minutes": 10,
+  "mem_headroom_mib": 4096,
+  "notify_provider": "slack",
+  "notify_env_file": "notify.env",
+  "notify_channel": "#gpu-queue",
+  "notify_events": ["launched", "finished", "started"],
+  "notify_users": {}
+}

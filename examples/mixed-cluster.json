@@ -1,0 +1,22 @@
+{
+  "hosts": [
+    {"name": "big", "label": "Big box (8× 80G)", "addr": "127.0.0.1",
+     "python": "/opt/tsched/.venv/bin/python", "pythonpath": "/opt/tsched"},
+    {"name": "mid", "label": "Mid box (4× 48G)", "ssh": "tsched@192.0.2.21",
+     "addr": "192.0.2.21", "python": "/usr/bin/python3", "pythonpath": "/opt/tsched"},
+    {"name": "ws1", "label": "Workstation 1 (1× 24G)", "ssh": "tsched@192.0.2.31",
+     "addr": "192.0.2.31", "python": "/usr/bin/python3", "pythonpath": "/opt/tsched"},
+    {"name": "ws2", "label": "Workstation 2 (2× 24G)", "ssh": "tsched@192.0.2.32",
+     "python": "/usr/bin/python3", "pythonpath": "/opt/tsched"}
+  ],
+  "default_host": "any",
+  "ssh_key": "keys/tsched_ed25519",
+  "ssh_from": ["192.0.2.20"],
+  "idle_window_minutes": 5,
+  "mem_headroom_mib": 2048,
+  "head_wait_limit": 3600,
+  "stall_minutes": 45,
+  "prune_enabled": true,
+  "prune_kill": false,
+  "prune_idle_minutes": 60
+}

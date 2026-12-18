@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# tsched: one GPU queue for all of your team's machines. See usage() below, or run `tsched -h`.
+#
+# The coordinator account runs the daemons and owns the queue (~/.tsched). Everyone else's
+# `tsched` talks to its gateway over a Unix socket (client mode): the gateway sees who you
+# are, and your tasks run as you after a one-time `tsched join`.
+set -euo pipefail
+
+ROOT=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+SELF=$ROOT/$(basename "$(readlink -f "${BASH_SOURCE[0]}")")
+PKG=$ROOT
+export PYTHONPATH=$PKG${PYTHONPATH:+:$PYTHONPATH}
+# The Python that can import ml_task_scheduler and pynvml: $TSCHED_PYTHON, a .venv next to
+# this script, else python3.
+PY=${TSCHED_PYTHON:-python3}
+[[ -z ${TSCHED_PYTHON:-} && -x $PKG/.venv/bin/python ]] && PY=$PKG/.venv/bin/python
+
+COORDINATOR=$(stat -c %U "$ROOT")
+COORDINATOR_UID=$(stat -c %u "$ROOT")
+COORDINATOR_HOME=$(getent passwd "$COORDINATOR" | cut -d: -f6)
+
+# ---- everyone but the coordinator: the gateway client ----------------------------------------
+
+if [[ $(id -u) != "$COORDINATOR_UID" ]]; then
+    export TSCHED_GATEWAY=$COORDINATOR_HOME/.tsched/public/gateway.sock
+    export TSCHED_COORDINATOR_UID=$COORDINATOR_UID TSCHED_SCRIPT=$SELF
+    case ${1:-help} in
+        help|-h|--help) ;;
+        admin) echo "error: 'tsched admin' is for the tsched admin ($COORDINATOR)" >&2; exit 1 ;;
+        *) exec "$PY" -m ml_task_scheduler.client "$@" ;;
+    esac
+fi
+
+# ---- the coordinator -------------------------------------------------------------------------
+
+STATE=${TSCHED_HOME:-$HOME/.tsched}
+CONFIG=$STATE/config.json
+DAEMON_DIR=$STATE/daemon
+DAEMONS=(telemetry scheduler gateway)
+CRON_TAG="# tsched watchdog"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+check_python() {
+    "$PY" -c 'import ml_task_scheduler' 2>/dev/null && return
+    die "cannot import ml_task_scheduler with $PY (PYTHONPATH=$PKG)"
+}
+
+tsched() { "$PY" -m ml_task_scheduler "$@"; }
+
+# ---- daemons ---------------------------------------------------------------------------------
+
+alive() { [[ $(ps -o stat= -p "$1" 2>/dev/null) == [^Z]* ]]; }
+
+pid_of() {
+    local pid
+    pid=$(cat "$DAEMON_DIR/$1.pid" 2>/dev/null) || return 1
+    alive "$pid" && echo "$pid"
+}
+
+# Each daemon holds an exclusive flock on <state>/<name>.lock while it runs.
+is_running() {
+    [[ -e $STATE/$1.lock ]] && ! flock -n "$STATE/$1.lock" true
+}
+
+# Returns 1 when the daemon does not start, so that the caller can start the others.
+start_one() {
+    local name=$1 log=$DAEMON_DIR/$1.log pid
+    if is_running "$name"; then
+        echo "$name: already running (pid $(pid_of "$name" || echo unknown))"
+        return
+    fi
+    mkdir -p "$DAEMON_DIR" && chmod 700 "$DAEMON_DIR"
+    (cd "$HOME" && exec setsid nohup "$PY" -m ml_task_scheduler "$name" >>"$log" 2>&1 </dev/null 9>&-) &
+    pid=$!
+    echo "$pid" >"$DAEMON_DIR/$name.pid"
+    sleep 2
+    if ! alive "$pid"; then
+        echo "$name: failed to start, last log lines:" >&2
+        tail -n 20 "$log" >&2
+        return 1
+    fi
+    echo "$name: started (pid $pid, log $log)"
+}
+
+start_all() {
+    local name failed=()
+    for name in "$@"; do start_one "$name" || failed+=("$name"); done
+    (( ${#failed[@]} == 0 )) || die "not started: ${failed[*]}"
+}
+
+stop_one() {
+    local name=$1 pid i
+    if ! is_running "$name"; then
+        echo "$name: not running"
+        return
+    fi
+    pid=$(pid_of "$name") || die "$name is running but was not started by this script; stop it by hand"
+    kill -TERM "$pid"
+    for i in $(seq 30); do
+        alive "$pid" || break
+        sleep 0.5
+    done
+    if alive "$pid"; then
+        kill -KILL "$pid"
+        echo "$name: killed (pid $pid did not stop in 15s)"
+    else
+        echo "$name: stopped"
+    fi
+    rm -f "$DAEMON_DIR/$name.pid"
+}
+
+targets() {
+    case ${1:-all} in
+        all) echo "${DAEMONS[@]}" ;;
+        telemetry|scheduler|gateway) echo "$1" ;;
+        *) die "unknown daemon '$1', expected telemetry, scheduler, gateway or all" ;;
+    esac
+}
+
+# ---- watchdog: cron restarts whatever stopped, and starts everything after a reboot ----------
+
+cron_install() {
+    { crontab -l 2>/dev/null | grep -vF "$CRON_TAG" || true
+      echo "@reboot sleep 30 && $SELF admin watchdog $CRON_TAG"
+      echo "*/2 * * * * $SELF admin watchdog $CRON_TAG"
+    } | crontab -
+    echo "watchdog: cron starts the daemons after a reboot and restarts them within 2 minutes"
+}
+
+cron_remove() {
+    { crontab -l 2>/dev/null | grep -vF "$CRON_TAG" || true; } | crontab -
+    echo "watchdog: removed from cron"
+}
+
+cron_installed() { crontab -l 2>/dev/null | grep -qF "$CRON_TAG"; }
+
+watchdog() {
+    mkdir -p "$DAEMON_DIR"
+    exec 9>"$STATE/watchdog.lock"
+    flock -n 9 || exit 0
+    local name out
+    for name in "${DAEMONS[@]}"; do
+        is_running "$name" && continue
+        out=$(start_one "$name" 2>&1) || true
+        echo "$(date '+%F %T') $out" >>"$DAEMON_DIR/watchdog.log"
+    done
+}
+
+# ---- status and install ---------------------------------------------------------------------
+
+started_at() { date -d "$(ps -o lstart= -p "$1")" '+%F %T' 2>/dev/null || echo unknown; }
+
+status() {
+    local name pid
+    echo "config:    $CONFIG$([[ -f $CONFIG ]] || echo ' (missing, using defaults)')"
+    echo "state dir: $STATE"
+    echo "package:   $PKG ($PY)"
+    for name in "${DAEMONS[@]}"; do
+        if is_running "$name"; then
+            pid=$(pid_of "$name" || echo "unknown, not started by this script")
+            printf '%-10s running (pid %s' "$name:" "$pid"
+            [[ $pid =~ ^[0-9]+$ ]] && printf ', started %s' "$(started_at "$pid")"
+            echo ")"
+        else
+            printf '%-10s stopped\n' "$name:"
+        fi
+    done
+    if cron_installed; then echo "watchdog:  on (cron)"; else echo "watchdog:  off (tsched admin start)"; fi
+}
+
+install_link() {
+    local dir=${1:-$HOME/.local/bin}
+    mkdir -p "$dir"
+    ln -sfn "$SELF" "$dir/tsched"
+    echo "installed $dir/tsched -> $SELF"
+}
+
+usage() {
+    cat <<EOF
+tsched: one GPU queue for all of your team's machines.
+
+Usage:
+  tsched COMMAND [OPTIONS]
+  tsched COMMAND -h        Show the options of a command.
+
+First time (once): tsched join     Let tsched run your tasks as you.
+
+Commands:
+  submit    Add a task to the queue.
+  free      Show which GPUs a task could start on now, on each machine.
+  status    Show the tasks. With a task number: the task, its processes and its output.
+  update    Change a waiting task.
+  cancel    Cancel tasks. Stop them if they run.
+  resubmit  Submit finished tasks again, as new tasks.
+  gpus      Show the GPUs now and over time.
+  whoami    Show your account and where tsched may run your tasks.
+  join      Let tsched run your tasks as you (adds a restricted key to ~/.ssh/authorized_keys).
+  leave     Undo join.
+
+Examples:
+  tsched free --mem 40G
+  tsched submit --gpus 1 --mem 40G --timeout 8h -- 'source .venv/bin/activate && python train.py'
+  tsched submit --host gpu-b --gpus 1 --mem 16G --cwd ~/proj -- bash run.sh
+  tsched status
+  tsched status 12 -f
+  tsched cancel 12
+EOF
+}
+
+admin_usage() {
+    cat <<EOF
+tsched admin: daemons and maintenance, for the coordinator account ($COORDINATOR).
+
+Usage:
+  tsched admin start [NAME]     Start the daemons and the cron watchdog.
+                                NAME: telemetry, scheduler, gateway or all (default).
+  tsched admin stop [NAME]      Stop the daemons (all: also the watchdog). Tasks keep running.
+  tsched admin restart [NAME]   Stop and start. Do this after a deploy or a config change.
+  tsched admin status           Show the daemons and the watchdog.
+  tsched admin log NAME [-f]    Show the log of a daemon (or 'watchdog').
+  tsched admin check            Check that every host answers and notifications work.
+  tsched admin install [DIR]    Put the command 'tsched' in DIR. Default: ~/.local/bin.
+  tsched admin gc [OPTIONS]     Delete old output files. See 'tsched admin gc -h'.
+
+Files:
+  Settings  $CONFIG
+  State     $STATE
+  Python    $PY (set TSCHED_PYTHON to change)
+EOF
+}
+
+admin() {
+    local cmd=${1:-help} name
+    shift || true
+    case $cmd in
+        help|-h|--help) admin_usage; return ;;
+        install) install_link "$@"; return ;;
+    esac
+    check_python
+    case $cmd in
+        start)   start_all $(targets "${1:-}"); cron_installed || cron_install ;;
+        stop)    [[ ${1:-all} == all ]] && cron_remove
+                 for name in $(targets "${1:-}" | tr ' ' '\n' | tac); do stop_one "$name"; done ;;
+        restart) for name in $(targets "${1:-}" | tr ' ' '\n' | tac); do stop_one "$name"; done
+                 start_all $(targets "${1:-}"); cron_installed || cron_install ;;
+        status)  status ;;
+        watchdog) watchdog ;;
+        log)
+            [[ ${1:-} =~ ^(telemetry|scheduler|gateway|watchdog)$ ]] \
+                || die "usage: tsched admin log telemetry|scheduler|gateway|watchdog [-f]"
+            [[ -f $DAEMON_DIR/$1.log ]] || die "no log yet for $1"
+            if [[ ${2:-} == -f ]]; then tail -n 50 -f "$DAEMON_DIR/$1.log"
+            else tail -n 50 "$DAEMON_DIR/$1.log"; fi ;;
+        check)   tsched check ;;
+        gc)      tsched gc "$@" ;;
+        *)       die "unknown admin command '$cmd'; run 'tsched admin -h'" ;;
+    esac
+}
+
+main() {
+    local cmd=${1:-help}
+    shift || true
+    case $cmd in
+        help|-h|--help) usage ;;
+        admin) admin "$@" ;;
+        join|leave) echo "the coordinator account ($COORDINATOR) runs tasks as itself; no need to $cmd" ;;
+        submit|update|cancel|resubmit|status|gpus|free|whoami) check_python; tsched "$cmd" "$@" ;;
+        *) die "unknown command '$cmd'; run 'tsched -h'" ;;
+    esac
+}
+
+main "$@"

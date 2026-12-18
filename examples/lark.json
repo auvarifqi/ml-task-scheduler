@@ -1,0 +1,12 @@
+{
+  "hosts": [
+    {"name": "gpu-a", "label": "Node A", "addr": "127.0.0.1", "pythonpath": "/opt/tsched"},
+    {"name": "gpu-b", "label": "Node B", "ssh": "tsched@192.0.2.11", "addr": "192.0.2.11",
+     "pythonpath": "/opt/tsched"}
+  ],
+  "ssh_key": "keys/tsched_ed25519",
+  "notify_provider": "lark",
+  "notify_env_file": "notify.env",
+  "notify_events": ["launched", "failed", "started"],
+  "notify_users": {"dana": "ou_0123456789abcdef"}
+}
