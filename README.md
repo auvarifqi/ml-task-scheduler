@@ -75,14 +75,20 @@ what fits, and starts jobs through a tiny launcher that records exactly how each
 ### One machine
 
 ```bash
-git clone <this repository> /opt/tsched && cd /opt/tsched
-python3 -m pip install nvidia-ml-py
+git clone https://github.com/auvarifqi/ml-task-scheduler.git "$HOME/ml-task-scheduler"
+cd "$HOME/ml-task-scheduler"
+python3 -m venv .venv
+.venv/bin/python -m pip install nvidia-ml-py
 ./tsched admin install          # puts `tsched` in ~/.local/bin
+export PATH="$HOME/.local/bin:$PATH"
 tsched admin start              # telemetry, scheduler, gateway + a cron watchdog
 tsched admin check              # lists the GPUs it found
-tsched submit --gpus 1 --mem 8G -- python -c 'import torch; print(torch.cuda.is_available())'
-tsched status 1 -f
+tsched submit --gpus 1 --mem 1G -- nvidia-smi -L
+tsched status
 ```
+
+The wrapper automatically uses the local `.venv`. To follow the submitted job, run
+`tsched status ID -f` with the ID printed by `tsched submit`.
 
 With no config file, `tsched` schedules on the GPUs of the machine it runs on. A job needs
 10 minutes of GPU history before it can start, so the first one waits that long.
